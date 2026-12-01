@@ -44,6 +44,8 @@ const COMPONENT_NAMES: Array<[RegExp, string]> = [
   [/\bDDC [Cc]onverter\b/g, 'CAD converter'],
   [/\bDDC v(?=\d)/g, 'converter v'],
   [/\bvia DDC\b/g, 'via the CAD converter'],
+  [/\bthrough DDC\b/g, 'through the CAD converter'],
+  [/\bDDC canonical\b/g, 'canonical'],
   [/\bwithout DDC\b/g, 'without the CAD converter'],
   [/\bDDC cad2data\b/g, 'cad2data'],
   [/\bDDC CWICR repository\b/g, 'cost database repository'],
