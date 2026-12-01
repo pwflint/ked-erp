@@ -161,6 +161,30 @@ def _str_to_float(value: str | None) -> float:
     return number if math.isfinite(number) else 0.0
 
 
+def _clean_assignee_text(value: str | None) -> str | None:
+    """A typed responsible name, trimmed; blank means none."""
+    text = (value or "").strip()
+    return text or None
+
+
+def _apply_assignee_choice(fields: dict) -> None:
+    """Keep one kind of assignee: a contact, or a name as typed.
+
+    A contact id in the update clears the typed name; a typed name (sent
+    without a contact) clears the contact; an explicit null contact clears
+    both, so unassigning leaves the cell empty.
+    """
+    if "assignee_id" in fields and fields["assignee_id"] is not None:
+        fields["assignee_text"] = None
+        return
+    if "assignee_text" in fields:
+        fields["assignee_text"] = _clean_assignee_text(fields["assignee_text"])
+        if fields["assignee_text"] is not None:
+            fields["assignee_id"] = None
+    if "assignee_id" in fields and fields["assignee_id"] is None:
+        fields.setdefault("assignee_text", None)
+
+
 def _money_decimal(value: object) -> Decimal | None:
     """A stored money value as an exact decimal; ``None`` when it is no number."""
     if value is None:
@@ -1495,6 +1519,8 @@ class _BoqGenerationPlan:
     boq_estimate_type: str | None
     schedule_start: date
     planned_end: str
+    # Inclusive end of the last work item; the completion milestone sits a working day later.
+    work_end: str
     requested_end: str | None
     fit: PlanFit
     activities: list[Activity]
@@ -2001,6 +2027,7 @@ class ScheduleService:
             budgeted_units=data.budgeted_units,
             installed_units=data.installed_units,
             assignee_id=data.assignee_id,
+            assignee_text=None if data.assignee_id is not None else _clean_assignee_text(data.assignee_text),
         )
         activity = await self.activity_repo.create(activity)
         activity_id = activity.id  # snapshot before update_fields() expires the instance
@@ -2467,6 +2494,11 @@ class ScheduleService:
         current_status = activity.status
 
         fields = data.model_dump(exclude_unset=True)
+        # A typed duration or finish pins the length: a BOQ quantity change no
+        # longer rescales it (see ``boq_followup``) until metadata unlocks it.
+        typed_length = fields.get("duration_days") is not None or fields.get("end_date") is not None
+        incoming_meta = fields.get("metadata")
+        lock_told = isinstance(incoming_meta, dict) and "duration_locked" in incoming_meta
 
         # The assignee is checked only when it changes to a new contact, and
         # the code only when it changes to a new value: clients resend
@@ -2474,6 +2506,7 @@ class ScheduleService:
         # hold duplicate codes that must stay editable.
         if fields.get("assignee_id") is not None and fields["assignee_id"] != activity.assignee_id:
             await self._assert_assignee_exists(fields["assignee_id"], actor_id)
+        _apply_assignee_choice(fields)
         new_code = (fields.get("wbs_code") or "").strip()
         new_parent = fields.get("parent_id")
         code_changes = bool(new_code) and new_code != (activity.wbs_code or "").strip()
@@ -2602,6 +2635,16 @@ class ScheduleService:
         # never block a no-op edit of a finished activity. Run before write.
         if becomes_completed and not was_completed:
             await self._assert_predecessors_complete(activity_id)
+
+        if (
+            typed_length
+            and not lock_told
+            and fields.get("duration_days") is not None
+            and fields["duration_days"] != activity.duration_days
+            and activity.boq_position_ids
+        ):
+            base_meta = fields.get("metadata_", activity.metadata_)
+            fields["metadata_"] = {**(base_meta if isinstance(base_meta, dict) else {}), "duration_locked": True}
 
         if fields:
             await self.activity_repo.update_fields(activity_id, **fields)
@@ -3488,7 +3531,10 @@ class ScheduleService:
                     status=effective_status,
                     calendar_id=act.calendar_id,
                     assignee_id=act.assignee_id,
-                    assignee_name=assignee_names.get(act.assignee_id) if act.assignee_id else None,
+                    assignee_name=(
+                        assignee_names.get(act.assignee_id) if act.assignee_id else act.assignee_text or None
+                    ),
+                    assignee_text=act.assignee_text,
                     client_visible=bool(act.client_visible),
                     constraint_type=normalize_constraint(act.constraint_type),
                     constraint_date=act.constraint_date,
@@ -3755,8 +3801,14 @@ class ScheduleService:
         write that moves, adds or removes an activity calls this. A schedule
         without dated activities keeps the end it has.
         """
-        values = await self.activity_repo.list_end_dates(schedule_id)
+        # The zero-length completion milestone sits the working day after the
+        # last work, so it is not where the work ends; milestones count only
+        # when nothing else is dated.
+        values = await self.activity_repo.list_end_dates(schedule_id, include_milestones=False)
         ends = [day for day in (_parse_day(value) for value in values) if day is not None]
+        if not ends:
+            values = await self.activity_repo.list_end_dates(schedule_id)
+            ends = [day for day in (_parse_day(value) for value in values) if day is not None]
         if not ends:
             return
         schedule = await self.schedule_repo.get_by_id(schedule_id)
@@ -4578,6 +4630,7 @@ class ScheduleService:
         # The completion milestone sits where CPM puts it: the working day
         # after the work, which the window kept a day for.
         planned_end = _start(layout.span)
+        work_end = _end(layout.span)
         start_ms = Activity(
             id=uuid.uuid4(),
             schedule_id=schedule_id,
@@ -4724,6 +4777,7 @@ class ScheduleService:
             boq_estimate_type=getattr(boq, "estimate_type", None),
             schedule_start=schedule_start,
             planned_end=planned_end,
+            work_end=work_end,
             requested_end=requested_end,
             fit=fit,
             activities=activities,
@@ -5130,7 +5184,7 @@ class ScheduleService:
         await self.schedule_repo.update_fields(
             schedule_id,
             start_date=plan.schedule_start.isoformat(),
-            end_date=plan.planned_end,
+            end_date=plan.work_end,
             metadata_=schedule_meta,
         )
 

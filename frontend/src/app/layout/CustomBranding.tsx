@@ -40,6 +40,7 @@ import { KED } from '@/ked/flags';
 import {
   useBrandingStore,
   BRANDING_MAX_LOGO_BYTES,
+  logoForTheme,
 } from '@/stores/useBrandingStore';
 
 interface CustomBrandingProps {
@@ -94,7 +95,7 @@ export function CustomBranding({ iconified }: CustomBrandingProps) {
   const { t } = useTranslation();
   const { mode, logoDataUrl: lightLogo, companyName, options } = useBrandingStore();
   const isDark = useThemeStore((s) => s.resolved) === 'dark';
-  const logoDataUrl = isDark && options.logoDarkDataUrl ? options.logoDarkDataUrl : lightLogo;
+  const logoDataUrl = logoForTheme(lightLogo, options.logoDarkDataUrl, isDark);
   // The brand is a workspace setting: only an admin edits it, and only while
   // the admin has the quick edit button switched on in Settings > General.
   const isAdmin = useAuthStore((s) => s.userRole) === 'admin';
